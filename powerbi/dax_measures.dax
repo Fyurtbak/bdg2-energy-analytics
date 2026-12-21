@@ -1,0 +1,267 @@
+// ============================================================================
+// BDG2 Building Energy Analytics: all measures of the Power BI report
+// Exported from Power BI Desktop (DAX query view -> "Define all measures").
+// Paste into DAX query view and run: the EVALUATE at the end returns the headline numbers.
+//
+// Tables (dbt marts in BigQuery):
+//   dim_building            one row per building (use type, site, city, floor area)
+//   fct_building_daily      daily kWh and cost per building, 2016-2017
+//   fct_building_scorecard  one row per building: expected vs actual 2017, CV(RMSE), flag
+//   predictions_daily       daily actual / baseline / LightGBM / selected prediction
+//   Tarih                   date table
+//
+// Where each page's numbers come from:
+//   1 Cost & intensity     [Fatura 2017], [Fatura payı], [Medyan EUI]
+//   2 Calendar             [Hafta sonu oranı], [Hafta sonu düşüşü], [Tatil oranı]
+//   3 Temperature          [Sıcakta artan payı], [Soğukta artan payı], [İlişkisiz payı]
+//   4 Model                [CV Referans], [CV LightGBM], [CV Seçilmiş], [Medyan CV *]
+//   5 Flagged buildings    [Değerlendirilen Bina], [İşaretli Bina], [İşaretlenme Oranı],
+//                          [Olası İsraf GWh], [Olası İsraf $]
+//   6 Top 10 buildings     [S8 İlk10 Pay], [S6 En Büyük Şehir], [S6 Şehir Alt], [S6 Fazla %]
+//   7 Single building      [Gerçekleşen kWh], [Olması Gereken kWh], [Fark %],
+//                          [Birikimli Fark %], [S9 Uyarı Ay No] (first month where the
+//                          cumulative gap is above 10% two months in a row), [S7 Başlık]
+//   8 Action plan          [S8 İlk10 $], [S8 Kalan $]
+// Measures named "S<n> ..." build the dynamic card and title texts of the pages.
+// ============================================================================
+
+DEFINE
+    MEASURE '_Ölçüler'[Değerlendirilen Bina] = CALCULATE ( COUNTROWS ( fct_building_scorecard ), fct_building_scorecard[has_full_year] = TRUE () )
+    MEASURE '_Ölçüler'[İşaretli Bina] = CALCULATE ( COUNTROWS ( fct_building_scorecard ), fct_building_scorecard[is_flagged] = TRUE () )
+    MEASURE '_Ölçüler'[Olası İsraf kWh] = CALCULATE ( SUM ( fct_building_scorecard[excess_kwh] ), fct_building_scorecard[is_flagged] = TRUE () )
+    MEASURE '_Ölçüler'[Olası İsraf GWh] = DIVIDE ( [Olası İsraf kWh], 1000000 )
+    MEASURE '_Ölçüler'[Olası İsraf $] = CALCULATE ( SUM ( fct_building_scorecard[excess_usd] ), fct_building_scorecard[is_flagged] = TRUE () )
+    MEASURE '_Ölçüler'[İşaretli Fazla Tüketim %] = CALCULATE (
+    DIVIDE ( SUM ( fct_building_scorecard[excess_kwh] ), SUM ( fct_building_scorecard[expected_kwh] ) ),
+    fct_building_scorecard[is_flagged] = TRUE ()
+)
+    MEASURE '_Ölçüler'[Medyan CV(RMSE)] = CALCULATE ( MEDIAN ( fct_building_scorecard[cv_rmse] ), fct_building_scorecard[has_full_year] = TRUE () )
+    MEASURE '_Ölçüler'[Güvenilir Model Payı] = DIVIDE (
+    CALCULATE ( COUNTROWS ( fct_building_scorecard ),
+        fct_building_scorecard[has_full_year] = TRUE (), fct_building_scorecard[cv_rmse] < 0.25 ),
+    [Değerlendirilen Bina]
+)
+    MEASURE '_Ölçüler'[S7 Başlık] = VAR b = SELECTEDVALUE ( dim_building[building_id] )
+VAR p = [Fark %]
+VAR n = COUNTROWS ( FILTER ( VALUES ( Tarih[Ay] ), [Fark %] > 0.10 ) )
+RETURN
+    IF (
+        ISBLANK ( b ),
+        "Bir işaretli bina seçin",
+        SUBSTITUTE ( b, "_", " " ) & " olması gerekenden %" & FORMAT ( p * 100, "0.0" )
+            & " fazla tüketti; fark " & n & " ay boyunca %10'u aştı"
+    )
+    MEASURE '_Ölçüler'[Gerçekleşen kWh] = SUM ( predictions_daily[actual_kwh] )
+    MEASURE '_Ölçüler'[Olması Gereken kWh] = SUM ( predictions_daily[expected_kwh] )
+    MEASURE '_Ölçüler'[Fark kWh] = [Gerçekleşen kWh] - [Olması Gereken kWh]
+    MEASURE '_Ölçüler'[Fark %] = DIVIDE ( [Fark kWh], [Olması Gereken kWh] )
+    MEASURE '_Ölçüler'[S7 Kullanım] = COALESCE ( SELECTEDVALUE ( dim_building[primary_use] ), "-" )
+    MEASURE '_Ölçüler'[S7 Model Hatası] = SELECTEDVALUE ( fct_building_scorecard[cv_rmse] )
+    MEASURE '_Ölçüler'[S7 Fark Metin] = FORMAT ( [Fark kWh] / 1000, "+#,0" ) & " MWh"
+    MEASURE '_Ölçüler'[S7 İsraf Metin] = "$" & FORMAT ( [Olası İsraf $], "#,0" )
+    MEASURE '_Ölçüler'[S7 Fark Renk] = IF ( [Fark kWh] > 0, "#E4572E", "#8E8590" )
+    MEASURE '_Ölçüler'[HS Artan İşaretli Pay] = VAR b = FILTER ( VALUES ( dim_building[building_id] ),
+            [İşaretli Bina] = 1 && NOT ISBLANK ( [HS Değişim] ) )
+RETURN DIVIDE ( COUNTROWS ( FILTER ( b, [HS Değişim] > 0.05 ) ), COUNTROWS ( b ) )
+    MEASURE '_Ölçüler'[HS Medyan Diğer] = MEDIANX (
+    FILTER (
+        VALUES ( dim_building[building_id] ),
+        CALCULATE ( COUNTROWS ( fct_building_scorecard ),
+            fct_building_scorecard[has_full_year] = TRUE (),
+            fct_building_scorecard[is_flagged] = FALSE () ) = 1
+    ),
+    [HS Oranı 2017]
+)
+    MEASURE '_Ölçüler'[HS Medyan İşaretli] = MEDIANX (
+    FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 ),
+    [HS Oranı 2017]
+)
+    MEASURE '_Ölçüler'[HS Değişim] = [HS Oranı 2017] - [HS Oranı 2016]
+    MEASURE '_Ölçüler'[HS Oranı 2016] = DIVIDE (
+    CALCULATE ( AVERAGE ( fct_building_daily[kwh] ),
+        fct_building_daily[year] = 2016,
+        fct_building_daily[is_weekend] = TRUE (), fct_building_daily[is_holiday] = FALSE () ),
+    CALCULATE ( AVERAGE ( fct_building_daily[kwh] ),
+        fct_building_daily[year] = 2016,
+        fct_building_daily[is_weekend] = FALSE (), fct_building_daily[is_holiday] = FALSE () )
+)
+    MEASURE '_Ölçüler'[HS Oranı 2017] = DIVIDE (
+    CALCULATE ( AVERAGE ( fct_building_daily[kwh] ),
+        fct_building_daily[year] = 2017,
+        fct_building_daily[is_weekend] = TRUE (), fct_building_daily[is_holiday] = FALSE () ),
+    CALCULATE ( AVERAGE ( fct_building_daily[kwh] ),
+        fct_building_daily[year] = 2017,
+        fct_building_daily[is_weekend] = FALSE (), fct_building_daily[is_holiday] = FALSE () )
+)
+    MEASURE '_Ölçüler'[HS Fazla Payı] = DIVIDE ( CALCULATE ( [İşaretli Fark kWh], Tarih[Gün No] >= 5 ), [İşaretli Fark kWh] )
+    MEASURE '_Ölçüler'[İşaretli Fark kWh] = SUMX ( FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 ), [Fark kWh] )
+    MEASURE '_Ölçüler'[HS Değişim Medyan İşaretli] = MEDIANX (
+    FILTER ( VALUES ( dim_building[building_id] ),
+        [İşaretli Bina] = 1 && NOT ISBLANK ( [HS Değişim] ) ),
+    [HS Değişim]
+)
+    MEASURE '_Ölçüler'[S8 K1] = FORMAT ( [Olası İsraf $] / 1000, "#,0" ) & " bin $"
+    MEASURE '_Ölçüler'[S8 K2] = FORMAT ( [HS Medyan İşaretli], "0.00" ) & " / " & FORMAT ( [HS Medyan Diğer], "0.00" )
+    MEASURE '_Ölçüler'[S8 K3] = VAR k = TOPN ( 1, VALUES ( dim_building[site_id] ), [Olası İsraf $], DESC )
+RETURN FORMAT ( SUMX ( k, [Olası İsraf $] ) / 1000, "#,0" ) & " bin $"
+    MEASURE '_Ölçüler'[Günlerin HS Payı] = DIVIDE (
+    CALCULATE ( COUNTROWS ( Tarih ), Tarih[Yıl] = 2017, Tarih[Gün No] >= 5 ),
+    CALCULATE ( COUNTROWS ( Tarih ), Tarih[Yıl] = 2017 )
+)
+    MEASURE '_Ölçüler'[İşaretli Fark %] = VAR b = FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 )
+RETURN DIVIDE ( SUMX ( b, [Fark kWh] ), SUMX ( b, [Olması Gereken kWh] ) )
+    MEASURE '_Ölçüler'[Diğer Fark %] = VAR b = FILTER ( VALUES ( dim_building[building_id] ),
+    CALCULATE ( COUNTROWS ( fct_building_scorecard ),
+        fct_building_scorecard[has_full_year] = TRUE (),
+        fct_building_scorecard[is_flagged] = FALSE () ) = 1 )
+RETURN DIVIDE ( SUMX ( b, [Fark kWh] ), SUMX ( b, [Olması Gereken kWh] ) )
+    MEASURE '_Ölçüler'[S9 Bugün] = "Fatura toplamına bakılıyor"
+    MEASURE '_Ölçüler'[S9 Hedef] = "Yılda " & FORMAT ( [Olası İsraf $], "#,0" ) & " $ olası israfı geri kazan"
+    MEASURE '_Ölçüler'[S9 Nasıl] = "Her ay binayı kendi “normal”iyle karşılaştır"
+    MEASURE '_Ölçüler'[Birikimli Fark %] = VAR ay = MAX ( Tarih[Ay No] )
+VAR donem = FILTER ( ALL ( Tarih ), Tarih[Yıl] = 2017 && Tarih[Ay No] <= ay )
+RETURN DIVIDE ( CALCULATE ( [Fark kWh], donem ), CALCULATE ( [Olması Gereken kWh], donem ) )
+    MEASURE '_Ölçüler'[S9 Ay Renk] = IF ( [Fark %] > 0.10, "#E4572E", "#8E8590" )
+    MEASURE '_Ölçüler'[S9 Uyarı Ay No] = MINX (
+    FILTER ( ALL ( Tarih[Ay No] ),
+        VAR a = Tarih[Ay No]
+        RETURN a >= 2
+            && CALCULATE ( [Birikimli Fark %], Tarih[Ay No] = a ) > 0.10
+            && CALCULATE ( [Birikimli Fark %], Tarih[Ay No] = a - 1 ) > 0.10 ),
+    Tarih[Ay No]
+)
+    MEASURE '_Ölçüler'[S9 Uyarı Metin] = IF ( ISBLANK ( [S9 Uyarı Ay No] ),
+    "Bu binada aylık kontrol uyarı vermezdi",
+    FORMAT ( DATE ( 2017, [S9 Uyarı Ay No], 1 ), "MMMM" ) & " sonu: aylık kontrol burada uyarırdı" )
+    MEASURE '_Ölçüler'[S8 İlk10 Pay] = VAR b = FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 )
+VAR t = TOPN ( 10, b, [Olası İsraf $], DESC )
+RETURN DIVIDE ( SUMX ( t, [Olası İsraf $] ), [Olası İsraf $] )
+    MEASURE '_Ölçüler'[S8 Renk] = VAR enBuyuk =
+    CALCULATE (
+        MAXX ( TOPN ( 1, VALUES ( dim_building[site_id] ), [Olası İsraf $], DESC ), dim_building[site_id] ),
+        ALLSELECTED ( dim_building )
+    )
+RETURN IF ( SELECTEDVALUE ( dim_building[site_id] ) = enBuyuk, "#E4572E", "#8E8590" )
+    MEASURE '_Ölçüler'[S10 Bugün] = "Fatura toplamına bakılıyor"
+    MEASURE '_Ölçüler'[S10 Bugün Alt] = "Hangi binanın fazla tükettiği görünmüyor"
+    MEASURE '_Ölçüler'[S10 Hedef] = "42 binayı olması gerekene çekmek"
+    MEASURE '_Ölçüler'[S10 Hedef Alt] = "Farkın maliyeti: $874.543 (2017)"
+    MEASURE '_Ölçüler'[S10 Nasıl] = "Her ay kontrol et"
+    MEASURE '_Ölçüler'[S10 Nasıl Alt] = "Birikimli fark 2 ay üst üste %10'u aşarsa uyarı · 42 binanın 41'i"
+    MEASURE '_Ölçüler'[S10 İlk10 $] = VAR b = FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 )
+RETURN SUMX ( TOPN ( 10, b, [Olası İsraf $], DESC ), [Olası İsraf $] )
+    MEASURE '_Ölçüler'[S10 Neyle] = "Bina karnesi + tesis ekibi ziyareti"
+    MEASURE '_Ölçüler'[S10 Neyle Alt] = "Power BI raporu her ay yeni veriyle yenilenir"
+    MEASURE '_Ölçüler'[S10 Ölçüt] = "Sonraki çeyrekte fark kapandı mı?"
+    MEASURE '_Ölçüler'[S10 Ölçüt Alt] = "Aynı karşılaştırma: ilk 10 bina ile kalan 32 bina"
+    MEASURE '_Ölçüler'[Bina · 2017] = FORMAT ( [Bina sayısı], "#,0" )
+    MEASURE '_Ölçüler'[Bina sayısı] = DISTINCTCOUNT ( dim_building[building_id] )
+    MEASURE '_Ölçüler'[2017 elektrik faturası] = FORMAT ( [Fatura 2017] / 1000000, "#,0" ) & " milyon $"
+    MEASURE '_Ölçüler'[Fatura 2017] = CALCULATE ( SUM ( fct_building_daily[cost_usd] ), fct_building_daily[year] = 2017 )
+    MEASURE '_Ölçüler'[Faturanın eğitim binalarında] = "%" & FORMAT ( CALCULATE ( [Fatura payı], dim_building[Tür] = "Eğitim" ) * 100, "0" )
+    MEASURE '_Ölçüler'[Fatura payı] = DIVIDE ( SUM ( fct_building_daily[cost_usd] ), CALCULATE ( SUM ( fct_building_daily[cost_usd] ), ALL ( dim_building[Tür], dim_building[Tür sıra] ) ) )
+    MEASURE '_Ölçüler'[En yoğun tüketim: sağlık] = FORMAT ( CALCULATE ( [Medyan EUI], dim_building[Tür] = "Sağlık" ), "#,0" ) & " kWh/m²"
+    MEASURE '_Ölçüler'[Medyan EUI] = MEDIANX (
+    FILTER (
+        VALUES ( dim_building[building_id] ),
+        CALCULATE ( MAX ( dim_building[sqm] ) ) > 0
+            && CALCULATE ( COUNTROWS ( fct_building_daily ) ) >= 600
+    ),
+    DIVIDE (
+        CALCULATE ( SUM ( fct_building_daily[kwh] ) )
+            / CALCULATE ( COUNTROWS ( fct_building_daily ) ) * 365,
+        CALCULATE ( MAX ( dim_building[sqm] ) )
+    )
+)
+    MEASURE '_Ölçüler'[Hafta sonu düşüşü (medyan bina)] = "▼ %" & FORMAT ( [Hafta sonu düşüşü] * 100, "0.0" )
+    MEASURE '_Ölçüler'[Hafta sonu düşüşü] = 1 - [Hafta sonu oranı]
+    MEASURE '_Ölçüler'[Hafta sonu oranı] = MEDIANX ( VALUES ( dim_building[building_id] ), DIVIDE ( CALCULATE ( AVERAGE ( fct_building_daily[kwh] ), fct_building_daily[is_weekend] = TRUE (), fct_building_daily[is_holiday] = FALSE () ), CALCULATE ( AVERAGE ( fct_building_daily[kwh] ), fct_building_daily[is_weekend] = FALSE (), fct_building_daily[is_holiday] = FALSE () ) ) )
+    MEASURE '_Ölçüler'[Ofis en çok düşüyor · Konaklama neredeyse sabit] = VAR Ofis = CALCULATE( [Hafta sonu düşüşü], dim_building[Tür] = "Ofis" )
+VAR Konaklama = CALCULATE( [Hafta sonu düşüşü], dim_building[Tür] = "Konaklama" )
+RETURN
+"▼ %" & FORMAT( ABS(Ofis) * 100, "0" ) & " / ▼ %" & FORMAT( ABS(Konaklama) * 100, "0" )
+    MEASURE '_Ölçüler'[Tatil oranı] = MEDIANX ( VALUES ( dim_building[building_id] ), DIVIDE ( CALCULATE ( AVERAGE ( fct_building_daily[kwh] ), fct_building_daily[is_holiday] = TRUE (), fct_building_daily[is_weekend] = FALSE () ), CALCULATE ( AVERAGE ( fct_building_daily[kwh] ), fct_building_daily[is_weekend] = FALSE (), fct_building_daily[is_holiday] = FALSE () ) ) )
+    MEASURE '_Ölçüler'[Tatil günü düşüşü (tipik bina)] = "▼ %" & FORMAT ( ( 1 - [Tatil oranı] ) * 100, "0.0" )
+    MEASURE '_Ölçüler'[Günlük ortalama kWh] = CALCULATE ( AVERAGE ( fct_building_daily[kwh] ), fct_building_daily[is_holiday] = FALSE () )
+    MEASURE '_Ölçüler'[Kart sıcakta] = "%" & FORMAT ( [Sıcakta artan payı] * 100, "0.0" )
+    MEASURE '_Ölçüler'[Sıcakta artan payı] = DIVIDE ( CALCULATE ( COUNTROWS ( dim_building ), dim_building[Sıcaklık sınıfı] = "Sıcakta artan" ), [Sıcaklık bina sayısı] )
+    MEASURE '_Ölçüler'[Sıcaklık bina sayısı] = CALCULATE ( COUNTROWS ( dim_building ), NOT ISBLANK ( dim_building[Sıcaklık sınıfı] ) )
+    MEASURE '_Ölçüler'[Kart soğukta] = "%" & FORMAT ( [Soğukta artan payı] * 100, "0.0" )
+    MEASURE '_Ölçüler'[Soğukta artan payı] = DIVIDE ( CALCULATE ( COUNTROWS ( dim_building ), dim_building[Sıcaklık sınıfı] = "Soğukta artan" ), [Sıcaklık bina sayısı] )
+    MEASURE '_Ölçüler'[Kart ilişkisiz] = "%" & FORMAT ( [İlişkisiz payı] * 100, "0.0" )
+    MEASURE '_Ölçüler'[İlişkisiz payı] = DIVIDE ( CALCULATE ( COUNTROWS ( dim_building ), dim_building[Sıcaklık sınıfı] = "İlişkisiz" ), [Sıcaklık bina sayısı] )
+    MEASURE '_Ölçüler'[Soğukta (grafik)] = - [Soğukta artan payı]
+    MEASURE '_Ölçüler'[İşaretlenme Oranı] = DIVIDE([İşaretli Bina], [Değerlendirilen Bina])
+    MEASURE '_Ölçüler'[Veri Setindeki Bina] = COUNTROWS(dim_building)
+    MEASURE '_Ölçüler'[2016 Verisi Olan] = COUNTROWS(fct_building_scorecard)
+    MEASURE '_Ölçüler'[Güvenilir Model] = CALCULATE(COUNTROWS(fct_building_scorecard), fct_building_scorecard[has_full_year] = TRUE(), fct_building_scorecard[cv_rmse] < 0.25)
+    MEASURE '_Ölçüler'[İlk 10 Payı] = DIVIDE(SUMX(TOPN(10, FILTER(fct_building_scorecard, fct_building_scorecard[is_flagged]), fct_building_scorecard[excess_usd]), fct_building_scorecard[excess_usd]), [Fazla USD])
+    MEASURE '_Ölçüler'[Fazla USD] = CALCULATE(SUM(fct_building_scorecard[excess_usd]), fct_building_scorecard[is_flagged] = TRUE())
+    MEASURE '_Ölçüler'[En Büyük Bina Metin] = FORMAT([En Büyük Bina USD] / 1000, "0") & " bin $"
+    MEASURE '_Ölçüler'[En Büyük Bina USD] = MAXX(FILTER(fct_building_scorecard, fct_building_scorecard[is_flagged]), fct_building_scorecard[excess_usd])
+    MEASURE '_Ölçüler'[En Çok İsraf Şehri] = VAR t = ADDCOLUMNS(VALUES(fct_building_scorecard[city]), "u", CALCULATE(SUM(fct_building_scorecard[excess_usd]), fct_building_scorecard[is_flagged] = TRUE()))
+RETURN MAXX(TOPN(1, t, [u]), fct_building_scorecard[city])
+    MEASURE '_Ölçüler'[CV Referans] = VAR n = COUNTROWS ( predictions_daily )
+VAR rmse = SQRT ( DIVIDE ( SUMX ( predictions_daily,
+    ( predictions_daily[actual_kwh] - predictions_daily[baseline_kwh] ) ^ 2 ), n ) )
+RETURN DIVIDE ( rmse, AVERAGE ( predictions_daily[actual_kwh] ) )
+    MEASURE '_Ölçüler'[CV LightGBM] = VAR n = COUNTROWS ( predictions_daily )
+VAR rmse = SQRT ( DIVIDE ( SUMX ( predictions_daily,
+    ( predictions_daily[actual_kwh] - predictions_daily[ml_kwh] ) ^ 2 ), n ) )
+RETURN DIVIDE ( rmse, AVERAGE ( predictions_daily[actual_kwh] ) )
+    MEASURE '_Ölçüler'[CV Seçilmiş] = VAR n = COUNTROWS ( predictions_daily )
+VAR rmse = SQRT ( DIVIDE ( SUMX ( predictions_daily,
+    ( predictions_daily[actual_kwh] - predictions_daily[expected_kwh] ) ^ 2 ), n ) )
+RETURN DIVIDE ( rmse, AVERAGE ( predictions_daily[actual_kwh] ) )
+    MEASURE '_Ölçüler'[Medyan CV Referans] = MEDIANX ( FILTER ( VALUES ( dim_building[building_id] ),
+    CALCULATE ( COUNTROWS ( fct_building_scorecard ), fct_building_scorecard[has_full_year] = TRUE () ) = 1 ),
+    [CV Referans] )
+    MEASURE '_Ölçüler'[Medyan CV LightGBM] = MEDIANX ( FILTER ( VALUES ( dim_building[building_id] ),
+    CALCULATE ( COUNTROWS ( fct_building_scorecard ), fct_building_scorecard[has_full_year] = TRUE () ) = 1 ),
+    [CV LightGBM] )
+    MEASURE '_Ölçüler'[Medyan CV Seçilmiş] = MEDIANX ( FILTER ( VALUES ( dim_building[building_id] ),
+    CALCULATE ( COUNTROWS ( fct_building_scorecard ), fct_building_scorecard[has_full_year] = TRUE () ) = 1 ),
+    [CV Seçilmiş] )
+    MEASURE '_Ölçüler'[LightGBM Seçilen Bina] = CALCULATE ( COUNTROWS ( fct_building_scorecard ),
+    fct_building_scorecard[has_full_year] = TRUE (),
+    fct_building_scorecard[model_used] = "LightGBM" )
+    MEASURE '_Ölçüler'[S4 Soru] = "Bu bina ne kadar tüketmeliydi?"
+    MEASURE '_Ölçüler'[S4 Soru Alt] = ""
+    MEASURE '_Ölçüler'[S4 Bugün] = "LightGBM regresyonu"
+    MEASURE '_Ölçüler'[S4 Bugün Alt] = ""
+    MEASURE '_Ölçüler'[S4 Uyguladık] = "2016'dan öğren → 2017'ye uygula"
+    MEASURE '_Ölçüler'[S4 Uyguladık Alt] = ""
+    MEASURE '_Ölçüler'[S4 Sonuç] = "CV(RMSE) < %25 → 890 bina"
+    MEASURE '_Ölçüler'[S4 Sonuç Alt] = ""
+    MEASURE '_Ölçüler'[S6 Pay Alt] = "En yüksek 10 binanın farktaki payı"
+    MEASURE '_Ölçüler'[S6 En Büyük Bina] = "$" & FORMAT ( SUMX ( FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 ), [Olası İsraf $] ), "#,0" )
+    MEASURE '_Ölçüler'[S6 En Büyük Bina Alt] = "42 binada farkın maliyeti"
+    MEASURE '_Ölçüler'[S6 En Büyük Şehir] = MAXX (
+    TOPN ( 1, FILTER ( VALUES ( dim_building[Şehir kısa] ), [İşaretli Bina] > 0 ), [Olası İsraf $], DESC ),
+    dim_building[Şehir kısa] )
+    MEASURE '_Ölçüler'[S6 Şehir Alt] = VAR s = [S6 En Büyük Şehir]
+VAR israf = CALCULATE ( [Olası İsraf $], dim_building[Şehir kısa] = s )
+VAR n = CALCULATE ( [İşaretli Bina], dim_building[Şehir kısa] = s )
+RETURN "Farkın %" & FORMAT ( DIVIDE ( israf, [Olası İsraf $] ) * 100, "0" ) & "'si · " & n & " işaretli bina"
+    MEASURE '_Ölçüler'[S6 Fazla %] = DIVIDE ( SUM ( fct_building_scorecard[excess_kwh] ), SUM ( fct_building_scorecard[expected_kwh] ) )
+    MEASURE '_Ölçüler'[Olası Sapma $] = CALCULATE ( SUM ( fct_building_scorecard[excess_usd] ), fct_building_scorecard[is_flagged] = TRUE () )
+    MEASURE '_Ölçüler'[2016–2017 toplam elektrik maliyeti] = FORMAT ( SUM ( fct_building_daily[cost_usd] ) / 1000000, "#,0.0" ) & " milyon $"
+    MEASURE '_Ölçüler'[Soğukta etiket] = IF ( SELECTEDVALUE ( dim_building[Şehir (gösterim)] ) = "Cardiff", "%" & FORMAT ( [Soğukta artan payı] * 100, "0.0" ) )
+    MEASURE '_Ölçüler'[Sıcakta etiket] = IF ( SELECTEDVALUE ( dim_building[Şehir (gösterim)] ) = "Washington", "%" & FORMAT ( [Sıcakta artan payı] * 100, "0.0" ) )
+    MEASURE '_Ölçüler'[S8 İlk10 $] = VAR t = ADDCOLUMNS ( FILTER ( VALUES ( dim_building[building_id] ), [İşaretli Bina] = 1 ), "@c", [Olası İsraf $] )
+RETURN SUMX ( TOPN ( 10, t, [@c], DESC ), [@c] )
+    MEASURE '_Ölçüler'[S8 Kalan $] = [Olası İsraf $] - [S8 İlk10 $]
+    MEASURE '_Ölçüler'[S8 İlk10 Etiket] = "İlk 10 bina · $" & FORMAT ( [S8 İlk10 $], "#,0" ) & " · %" & FORMAT ( DIVIDE ( [S8 İlk10 $], [Olası İsraf $] ) * 100, "0.0" )
+    MEASURE '_Ölçüler'[S8 Kalan Etiket] = "Kalan 32 bina · $" & FORMAT ( [S8 Kalan $], "#,0" ) & " · %" & FORMAT ( DIVIDE ( [S8 Kalan $], [Olası İsraf $] ) * 100, "0.0" )
+
+EVALUATE
+ROW (
+    "Değerlendirilen Bina", [Değerlendirilen Bina],
+    "İşaretli Bina", [İşaretli Bina],
+    "İşaretlenme Oranı", [İşaretlenme Oranı],
+    "Olası İsraf GWh", [Olası İsraf GWh],
+    "Olası İsraf $", [Olası İsraf $],
+    "İlk 10 binanın payı", [S8 İlk10 Pay],
+    "Medyan CV(RMSE)", [Medyan CV(RMSE)],
+    "Güvenilir Model Payı", [Güvenilir Model Payı]
+)

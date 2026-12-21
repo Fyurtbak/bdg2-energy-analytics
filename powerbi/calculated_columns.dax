@@ -1,0 +1,30 @@
+// Calculated columns on dim_building (shared by the team in Slack).
+
+Karnede = CALCULATE ( COUNTROWS ( fct_building_scorecard ) ) > 0      // building is in the scorecard
+
+Tür =
+SWITCH (
+    dim_building[primary_use],
+    "Education", "Eğitim",
+    "Office", "Ofis",
+    "Entertainment/public assembly", "Toplanma / eğlence",
+    "Public services", "Kamu hizmetleri",
+    "Lodging/residential", "Konaklama",
+    "Healthcare", "Sağlık",
+    "Diğer"
+)
+
+Tür sıra =                                                              // sort order; Tür is "Sort by column: Tür sıra"
+SWITCH (
+    dim_building[Tür],
+    "Eğitim", 1, "Ofis", 2, "Toplanma / eğlence", 3,
+    "Kamu hizmetleri", 4, "Konaklama", 5, "Sağlık", 6,
+    7
+)
+
+Şehir (gösterim) =                                                      // buildings with a hidden location show their price region
+IF (
+    ISBLANK ( dim_building[city] ) || dim_building[city] = "",
+    "Konum gizli (" & dim_building[price_region] & ")",
+    dim_building[city]
+)
